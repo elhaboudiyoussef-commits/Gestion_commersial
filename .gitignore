@@ -2,6 +2,7 @@
 .env
 .venv/
 venv/
+chat.txt
 
 # Python
 __pycache__/
