@@ -8,39 +8,63 @@ class Commande(BaseModel):
         self.stock_service = Stock()
 
     def creer(self, id_client):
+        # Create a new empty order in "en_attente" status
         sql = "INSERT INTO commande (id_client, statut, total) VALUES (%s, 'en_attente', 0)"
         return self._execute(sql, (id_client,))
 
     def ajouter_ligne(self, id_commande, id_produit, quantite):
-        sql_pro = "SELECT prix_vente FROM produit WHERE id_produit = %s"
-        produit = self._fetch(sql_pro, (id_produit,), fetch=False)
-        if not produit:
-            return False, "Produit introuvable."
+        # Add a product line to an "en_attente" order (atomic, validated)
+        def work(cursor):
+            cursor.execute(
+                "SELECT statut FROM commande WHERE id_commande = %s FOR UPDATE",
+                (id_commande,),
+            )
+            cmd = cursor.fetchone()
+            if not cmd:
+                return (False, "Commande introuvable.")
+            if cmd["statut"] != "en_attente":
+                return (False, "Commande non modifiable.")
 
-        cmd = self._fetch(
-            "SELECT statut FROM commande WHERE id_commande = %s",
-            (id_commande,), fetch=False,
-        )
-        if not cmd or cmd["statut"] != "en_attente":
-            return False, "Commande non modifiable."
+            try:
+                q = int(quantite)
+            except (TypeError, ValueError):
+                return (False, "Quantité invalide.")
+            if q <= 0:
+                return (False, "La quantité doit être positive.")
 
-        prix_unitaire = produit["prix_vente"]
-        sql_line = """
-            INSERT INTO ligne_commande (id_commande, id_produit, quantite, prix_unitaire)
-            VALUES (%s, %s, %s, %s)
-        """
-        res_line = self._execute(sql_line, (id_commande, id_produit, quantite, prix_unitaire))
-        if not res_line:
-            return False, "Erreur d'ajout de ligne."
+            cursor.execute(
+                "SELECT prix_vente FROM produit WHERE id_produit = %s",
+                (id_produit,),
+            )
+            produit = cursor.fetchone()
+            if not produit:
+                return (False, "Produit introuvable.")
+            prix_unitaire = produit["prix_vente"]
 
-        total_ligne = quantite * prix_unitaire
-        self._execute(
-            "UPDATE commande SET total = total + %s WHERE id_commande = %s",
-            (total_ligne, id_commande),
-        )
-        return True, None
+            cursor.execute(
+                "SELECT id_ligne FROM ligne_commande "
+                "WHERE id_commande = %s AND id_produit = %s",
+                (id_commande, id_produit),
+            )
+            if cursor.fetchone():
+                return (False, "Ce produit est déjà dans la commande.")
+
+            cursor.execute(
+                "INSERT INTO ligne_commande "
+                "(id_commande, id_produit, quantite, prix_unitaire) "
+                "VALUES (%s, %s, %s, %s)",
+                (id_commande, id_produit, q, prix_unitaire),
+            )
+            cursor.execute(
+                "UPDATE commande SET total = total + %s WHERE id_commande = %s",
+                (q * prix_unitaire, id_commande),
+            )
+            return (True, None)
+
+        return self._locked_transaction(work)
 
     def get_all(self):
+        # Return all orders with client name
         sql = """
             SELECT c.id_commande, c.date_commande, c.statut, c.total, cl.nom AS client
             FROM commande c
@@ -50,6 +74,7 @@ class Commande(BaseModel):
         return self._fetch(sql) or []
 
     def get_lignes(self, id_commande):
+        # Return all lines of an order
         sql = """
             SELECT l.id_ligne, l.id_produit, p.designation, l.quantite,
                    l.prix_unitaire, (l.quantite * l.prix_unitaire) AS sous_total
@@ -60,74 +85,133 @@ class Commande(BaseModel):
         return self._fetch(sql, (id_commande,)) or []
 
     def supprimer_ligne(self, id_ligne):
-        ligne = self._fetch(
-            "SELECT id_commande, id_produit, quantite, prix_unitaire FROM ligne_commande WHERE id_ligne = %s",
-            (id_ligne,), fetch=False,
-        )
-        if not ligne:
-            return False, "Ligne introuvable."
+        # Delete a line and update the order total (atomic)
+        def work(cursor):
+            cursor.execute(
+                "SELECT id_commande, quantite, prix_unitaire "
+                "FROM ligne_commande WHERE id_ligne = %s FOR UPDATE",
+                (id_ligne,),
+            )
+            ligne = cursor.fetchone()
+            if not ligne:
+                return (False, "Ligne introuvable.")
 
-        total_ligne = ligne["quantite"] * ligne["prix_unitaire"]
-        if self._execute("DELETE FROM ligne_commande WHERE id_ligne = %s", (id_ligne,)) is None:
-            return False, "Erreur suppression."
+            total_ligne = ligne["quantite"] * ligne["prix_unitaire"]
+            cursor.execute(
+                "DELETE FROM ligne_commande WHERE id_ligne = %s",
+                (id_ligne,),
+            )
+            cursor.execute(
+                "UPDATE commande SET total = total - %s WHERE id_commande = %s",
+                (total_ligne, ligne["id_commande"]),
+            )
+            return (True, None)
 
-        self._execute(
-            "UPDATE commande SET total = total - %s WHERE id_commande = %s",
-            (total_ligne, ligne["id_commande"]),
-        )
-        return True, None
+        return self._locked_transaction(work)
 
     def valider(self, id_commande):
-        cmd = self._fetch(
-            "SELECT statut FROM commande WHERE id_commande = %s",
-            (id_commande,), fetch=False,
-        )
-        if not cmd or cmd["statut"] != "en_attente":
-            return False, "Commande non validable."
-
-        lignes = self.get_lignes(id_commande)
-        if not lignes:
-            return False, "Commande vide."
-
-        for l in lignes:
-            p = self._fetch(
-                "SELECT quantite_stock FROM produit WHERE id_produit = %s",
-                (l["id_produit"],), fetch=False,
+        # Validate an order: lock rows, check stock, deduct stock, log movements.
+        def work(cursor):
+            cursor.execute(
+                "SELECT statut FROM commande WHERE id_commande = %s FOR UPDATE",
+                (id_commande,),
             )
-            if not p or p["quantite_stock"] < l["quantite"]:
-                return False, f"Stock insuffisant pour {l['designation']}."
+            cmd = cursor.fetchone()
+            if not cmd:
+                return (False, "Commande introuvable.")
+            if cmd["statut"] != "en_attente":
+                return (False, "Commande non validable.")
 
-        for l in lignes:
-            self.stock_service.sortie(l["id_produit"], l["quantite"], "Validation")
+            # FIX #4: ORDER BY prevents deadlocks between concurrent orders
+            cursor.execute(
+                """
+                SELECT p.id_produit, p.designation, p.quantite_stock,
+                       l.quantite AS qte_cmd
+                FROM ligne_commande l
+                JOIN produit p ON p.id_produit = l.id_produit
+                WHERE l.id_commande = %s
+                ORDER BY p.id_produit
+                FOR UPDATE
+                """,
+                (id_commande,),
+            )
+            lignes = cursor.fetchall()
+            if not lignes:
+                return (False, "Commande vide.")
 
-        self._execute(
-            "UPDATE commande SET statut = 'validee' WHERE id_commande = %s",
-            (id_commande,),
-        )
-        return True, None
+            for l in lignes:
+                if l["quantite_stock"] < l["qte_cmd"]:
+                    return (False, f"Stock insuffisant pour {l['designation']}.")
+
+            for l in lignes:
+                cursor.execute(
+                    "UPDATE produit SET quantite_stock = quantite_stock - %s "
+                    "WHERE id_produit = %s",
+                    (l["qte_cmd"], l["id_produit"]),
+                )
+                cursor.execute(
+                    "INSERT INTO mouvement_stock "
+                    "(id_produit, type_mouvement, quantite, motif) "
+                    "VALUES (%s, 'sortie', %s, 'Validation')",
+                    (l["id_produit"], l["qte_cmd"]),
+                )
+
+            cursor.execute(
+                "UPDATE commande SET statut = 'validee' WHERE id_commande = %s",
+                (id_commande,),
+            )
+            return (True, None)
+
+        return self._locked_transaction(work)
 
     def livrer(self, id_commande):
+        # FIX #1: use _transaction with check_affected so 0 rows = failure
         sql = "UPDATE commande SET statut = 'livree' WHERE id_commande = %s AND statut = 'validee'"
-        return self._execute(sql, (id_commande,))
+        return self._transaction([(sql, (id_commande,), True)])
 
     def annuler(self, id_commande):
-        cmd = self._fetch(
-            "SELECT statut FROM commande WHERE id_commande = %s",
-            (id_commande,), fetch=False,
-        )
-        if not cmd or cmd["statut"] not in ("en_attente", "validee"):
-            return False, "Commande non annulable."
-
-        if cmd["statut"] == "validee":
-            lignes = self._fetch(
-                "SELECT id_produit, quantite FROM ligne_commande WHERE id_commande = %s",
+        # Cancel an order; restore stock if it was already validated (atomic)
+        def work(cursor):
+            cursor.execute(
+                "SELECT statut FROM commande WHERE id_commande = %s FOR UPDATE",
                 (id_commande,),
-            ) or []
-            for l in lignes:
-                self.stock_service.entree(l["id_produit"], l["quantite"], "Annulation commande")
+            )
+            cmd = cursor.fetchone()
+            if not cmd or cmd["statut"] not in ("en_attente", "validee"):
+                return (False, "Commande non annulable.")
 
-        success = self._execute(
-            "UPDATE commande SET statut = 'annulee' WHERE id_commande = %s",
-            (id_commande,),
-        )
-        return (True, None) if success is not None else (False, "Erreur lors de l'annulation.")
+            # FIX #3: refuse to cancel if an invoice already exists
+            cursor.execute(
+                "SELECT id_facture FROM facture WHERE id_commande = %s",
+                (id_commande,),
+            )
+            if cursor.fetchone():
+                return (False, "Impossible: une facture existe pour cette commande.")
+
+            if cmd["statut"] == "validee":
+                cursor.execute(
+                    "SELECT id_produit, quantite FROM ligne_commande "
+                    "WHERE id_commande = %s",
+                    (id_commande,),
+                )
+                lignes = cursor.fetchall()
+                for l in lignes:
+                    cursor.execute(
+                        "UPDATE produit SET quantite_stock = quantite_stock + %s "
+                        "WHERE id_produit = %s",
+                        (l["quantite"], l["id_produit"]),
+                    )
+                    cursor.execute(
+                        "INSERT INTO mouvement_stock "
+                        "(id_produit, type_mouvement, quantite, motif) "
+                        "VALUES (%s, 'entree', %s, 'Annulation commande')",
+                        (l["id_produit"], l["quantite"]),
+                    )
+
+            cursor.execute(
+                "UPDATE commande SET statut = 'annulee' WHERE id_commande = %s",
+                (id_commande,),
+            )
+            return (True, None)
+
+        return self._locked_transaction(work)

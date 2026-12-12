@@ -4,6 +4,7 @@ from models.base import BaseModel
 class Stock(BaseModel):
 
     def add_mouvement(self, id_produit, type_mvt, quantite, motif):
+        # Insert a single stock movement (no transaction needed)
         sql = """
             INSERT INTO mouvement_stock (id_produit, type_mouvement, quantite, motif)
             VALUES (%s, %s, %s, %s)
@@ -11,24 +12,34 @@ class Stock(BaseModel):
         return self._execute(sql, (id_produit, type_mvt, quantite, motif))
 
     def entree(self, id_produit, quantite, motif="Achat"):
-        sql_update = "UPDATE produit SET quantite_stock = quantite_stock + %s WHERE id_produit = %s"
-        success = self._execute(sql_update, (quantite, id_produit))
-        if success is not None:
-            self.add_mouvement(id_produit, "entree", quantite, motif)
-            return True
-        return False
+        # Increase stock and record the movement in one transaction
+        sql_update = (
+            "UPDATE produit SET quantite_stock = quantite_stock + %s "
+            "WHERE id_produit = %s"
+        )
+        sql_mvt = """
+            INSERT INTO mouvement_stock (id_produit, type_mouvement, quantite, motif)
+            VALUES (%s, 'entree', %s, %s)
+        """
+        return self._transaction([
+            (sql_update, (quantite, id_produit), True),   # product must exist
+            (sql_mvt, (id_produit, quantite, motif), False),
+        ]) is not None
 
     def sortie(self, id_produit, quantite, motif="Vente"):
-        sql_check = "SELECT quantite_stock FROM produit WHERE id_produit = %s"
-        produit = self._fetch(sql_check, (id_produit,), fetch=False)
-        if not produit or produit["quantite_stock"] < quantite:
-            return False
-        sql_update = "UPDATE produit SET quantite_stock = quantite_stock - %s WHERE id_produit = %s"
-        success = self._execute(sql_update, (quantite, id_produit))
-        if success is not None:
-            self.add_mouvement(id_produit, "sortie", quantite, motif)
-            return True
-        return False
+        # Decrease stock only if enough quantity, then log the movement
+        sql_update = (
+            "UPDATE produit SET quantite_stock = quantite_stock - %s "
+            "WHERE id_produit = %s AND quantite_stock >= %s"
+        )
+        sql_mvt = """
+            INSERT INTO mouvement_stock (id_produit, type_mouvement, quantite, motif)
+            VALUES (%s, 'sortie', %s, %s)
+        """
+        return self._transaction([
+            (sql_update, (quantite, id_produit, quantite), True),  # must affect 1 row
+            (sql_mvt, (id_produit, quantite, motif), False),
+        ]) is not None
 
     def get_mouvements(self, limite=100):
         sql = """

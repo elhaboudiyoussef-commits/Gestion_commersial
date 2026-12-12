@@ -1,42 +1,55 @@
 import datetime
+import secrets
 from models.base import BaseModel
 
 
 class Facture(BaseModel):
 
+    VALID_PAIEMENT_STATUS = ("impaye", "paye")
+
     def creer(self, id_commande, remise=0.0, mode_paiement="especes", statut_paiement="impaye"):
-        sql_cmd = "SELECT total, statut FROM commande WHERE id_commande = %s"
-        cmd = self._fetch(sql_cmd, (id_commande,), fetch=False)
-        if not cmd or cmd["statut"] not in ("validee", "livree"):
-            return False, "Commande introuvable ou non validée."
+        # Create an invoice for a validated order (atomic)
+        def work(cursor):
+            cursor.execute(
+                "SELECT total, statut FROM commande WHERE id_commande = %s FOR UPDATE",
+                (id_commande,),
+            )
+            cmd = cursor.fetchone()
+            if not cmd or cmd["statut"] not in ("validee", "livree"):
+                return (False, "Commande introuvable ou non validée.")
 
-        if self._fetch("SELECT id_facture FROM facture WHERE id_commande = %s", (id_commande,), fetch=False):
-            return False, "Facture existe déjà pour cette commande."
+            cursor.execute(
+                "SELECT id_facture FROM facture WHERE id_commande = %s",
+                (id_commande,),
+            )
+            if cursor.fetchone():
+                return (False, "Facture existe déjà pour cette commande.")
 
-        total_cmd = float(cmd["total"])
-        remise = float(remise)
-        if remise < 0:
-            return False, "La remise ne peut pas être négative."
-        if remise > total_cmd:
-            return False, "La remise dépasse le total de la commande."
+            total_cmd = float(cmd["total"])
+            remise_f = float(remise)
+            if remise_f < 0:
+                return (False, "La remise ne peut pas être négative.")
+            if remise_f > total_cmd:
+                return (False, "La remise dépasse le total de la commande.")
 
-        montant_total = total_cmd - remise
-        numero = f"FAC-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}"
+            montant_total = total_cmd - remise_f
+            numero = (
+                f"FAC-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}"
+                f"-{secrets.token_hex(2).upper()}"
+            )
 
-        sql_insert = """
-            INSERT INTO facture
-            (numero_facture, id_commande, remise, montant_total, mode_paiement, statut_paiement)
-            VALUES (%s, %s, %s, %s, %s, %s)
-        """
-        res = self._execute(
-            sql_insert,
-            (numero, id_commande, remise, montant_total, mode_paiement, statut_paiement),
-        )
-        if res:
-            return True, numero
-        return False, "Erreur lors de la création de la facture."
+            cursor.execute(
+                "INSERT INTO facture "
+                "(numero_facture, id_commande, remise, montant_total, mode_paiement, statut_paiement) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (numero, id_commande, remise_f, montant_total, mode_paiement, statut_paiement),
+            )
+            return (True, numero)
+
+        return self._locked_transaction(work)
 
     def get_all(self):
+        # Return all invoices with client name
         sql = """
             SELECT f.id_facture, f.numero_facture, f.date_facture, f.montant_total,
             f.statut_paiement, c.id_commande, cl.nom AS client
@@ -48,14 +61,19 @@ class Facture(BaseModel):
         return self._fetch(sql) or []
 
     def get_by_commande(self, id_commande):
+        # Return the invoice attached to an order
         sql = "SELECT * FROM facture WHERE id_commande = %s"
         return self._fetch(sql, (id_commande,), fetch=False)
 
     def update_statut_paiement(self, id_facture, statut):
+        # Update the payment status of an invoice (validated)
+        if statut not in self.VALID_PAIEMENT_STATUS:
+            return False
         sql = "UPDATE facture SET statut_paiement = %s WHERE id_facture = %s"
         return self._execute(sql, (statut, id_facture))
 
     def generer_pdf(self, id_facture, chemin="/tmp/facture.pdf"):
+        # Generate a PDF file for an invoice
         from reportlab.lib.pagesizes import A4
         from reportlab.lib import colors
         from reportlab.lib.units import cm

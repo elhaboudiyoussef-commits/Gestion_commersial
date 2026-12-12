@@ -1,18 +1,5 @@
-# Environment
 .env
-.venv/
 venv/
-chat.txt
-
-# Python
 __pycache__/
-*.py[cod]
-*$py.class
-
-# Logs
 logs/
-*.log
-
-# Build & OS
-*.deb
-.DS_Store
+*.pyc
